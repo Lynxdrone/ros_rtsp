@@ -73,14 +73,16 @@ static gboolean session_cleanup(Image2RTSPNodelet *nodelet, gboolean ignored)
     return TRUE;
 }
 
-GstRTSPServer *Image2RTSPNodelet::rtsp_server_create(const std::string& port) {
+GstRTSPServer *Image2RTSPNodelet::rtsp_server_create(const std::string& address,
+                                                    const std::string& port) {
     GstRTSPServer *server;
 
     /* create a server instance */
     server = gst_rtsp_server_new();
 
-  // char *port = (char *) port;
-  g_object_set(server, "service", port.c_str(), NULL);
+    /* configure listening address and port */
+    gst_rtsp_server_set_address(server, address.c_str());
+    g_object_set(server, "service", port.c_str(), NULL);
 
     /* attach the server to the default maincontext */
     gst_rtsp_server_attach(server, NULL);

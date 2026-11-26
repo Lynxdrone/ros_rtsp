@@ -20,7 +20,9 @@ namespace image2rtsp {
             void imageCallback(const sensor_msgs::Image::ConstPtr& msg, const std::string& topic);
             void video_mainloop_start();
             void rtsp_server_add_url(const char *url, const char *sPipeline, GstElement **appsrc);
-            GstRTSPServer *rtsp_server_create(const std::string& port);
+            GstRTSPServer *rtsp_server_create(const std::string& address, const std::string& port);
+            GstElement *pipeline_push_create(const std::string &pipeline_str, GstElement **appsrc_out);
+            std::map<std::string, GstElement*> push_pipelines; // garder les refs vivantes
     };
 }
 

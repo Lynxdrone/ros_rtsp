@@ -17,7 +17,7 @@ using namespace image2rtsp;
 
 void Image2RTSPNodelet::onInit() {
     string pipeline, mountpoint, bitrate, caps;
-    string pipeline_tail =  " key-int-max=30 ! video/x-h264, profile=baseline ! rtph264pay name=pay0 pt=96 )"; // Gets completed based on rosparams below
+    string pipeline_tail =  " key-int-max=20 ! video/x-h264, profile=baseline ! rtph264pay name=pay0 pt=96 )"; // Gets completed based on rosparams below
 
     NODELET_DEBUG("Initializing image2rtsp nodelet...");
 
@@ -36,7 +36,7 @@ void Image2RTSPNodelet::onInit() {
     nh.getParam("port", this->port);
 
     video_mainloop_start();
-  rtsp_server = rtsp_server_create(port);
+    rtsp_server = rtsp_server_create("0.0.0.0",port);
 
     // Go through and parse each stream
     for(XmlRpc::XmlRpcValue::ValueStruct::const_iterator it = streams.begin(); it != streams.end(); ++it)
@@ -58,24 +58,92 @@ void Image2RTSPNodelet::onInit() {
         // ROS Image topic?
         else if (stream["type"]=="topic")
         {
-            /* Keep record of number of clients connected to each topic.
-            * so we know to stop subscribing when no-one is connected. */
             num_of_clients[mountpoint] = 0;
             appsrc[mountpoint] = NULL;
             caps = static_cast<std::string>(stream["caps"]);
 
-            // Setup the full pipeline
-            pipeline = "( appsrc name=imagesrc do-timestamp=true min-latency=0 max-latency=0 max-bytes=1000 is-live=true ! videoconvert ! videoscale ! " + caps + " ! x264enc tune=zerolatency bitrate=" + bitrate + pipeline_tail;
+            std::string enc_stage=
+                    ("! nvv4l2h265enc "
+                    "bitrate=" + bitrate + " "
+                    "profile=0 "
+                    "num-B-Frames=0 "
+                    "num-Ref-Frames=1 "
+                    "iframeinterval=30 "
+                    "idrinterval=30 "
+                    "insert-sps-pps=true "
+                    "! h265parse "
+                    "! rtph265pay name=pay0 pt=96 )");
+
+            pipeline =
+                "( appsrc name=imagesrc "
+                "do-timestamp=true "
+                "is-live=true "
+                "format=time "
+                "! video/x-raw,format=BGR,width=1280,height=720,framerate=30/1 "
+                "! videoconvert "
+                "! video/x-raw,format=NV12 "
+                "! nvvidconv "
+                + enc_stage;
 
             // Add the pipeline to the rtsp server
             rtsp_server_add_url(mountpoint.c_str(), pipeline.c_str(), (GstElement **)&(appsrc[mountpoint]));
+
+        }else if (stream["type"] == "topic_push"){
+            mountpoint = static_cast<std::string>(stream["mountpoint"]); // nom logique, pas une URL RTSP
+            std::string source = static_cast<std::string>(stream["source"]);
+            std::string dest    = static_cast<std::string>(stream["destination"]); // rtsp://pub:pw@ip:8555/oak
+
+            // Note: pas de "( ... pay0 )" ici, cette convention est propre à
+            // gst_rtsp_media_factory_set_launch, pas à gst_parse_launch.
+            pipeline =
+                "appsrc name=imagesrc do-timestamp=true is-live=true format=time "
+                "! video/x-raw,format=BGR,width=1280,height=720,framerate=30/1 "
+                "! videoconvert ! video/x-raw,format=NV12 ! nvvidconv "
+                "! nvv4l2h264enc bitrate=" + bitrate + " control-rate=1 iframeinterval=30 "
+                "insert-sps-pps=true preset-level=1 "
+                "! h264parse config-interval=1 "
+                "! rtspclientsink location=" + dest + " protocols=udp";
+
+            GstElement *appsrc_elem = nullptr;
+            push_pipelines[mountpoint] = pipeline_push_create(pipeline, &appsrc_elem);
+            appsrc[mountpoint] = (GstAppSrc*)appsrc_elem;
+
+            // Abonnement permanent : pas de gating par client RTSP connecté,
+            // rtspclientsink pousse en continu dès que le pipeline tourne.
+            subs[mountpoint] = nh.subscribe<sensor_msgs::Image>(source, 1,
+                boost::bind(&Image2RTSPNodelet::imageCallback, this, boost::placeholders::_1, mountpoint));
+
+            NODELET_INFO("Pushing H264 stream to %s", dest.c_str());
         }
         else
         {
             ROS_ERROR("Undefined stream type. Check your stream_setup.yaml file.");
         }
-        NODELET_INFO("Stream available at rtsp://%s:%s%s", gst_rtsp_server_get_address(rtsp_server), port.c_str(), mountpoint.c_str());
+        ROS_INFO("Stream available at rtsp://%s:%s%s", gst_rtsp_server_get_address(rtsp_server), port.c_str(), mountpoint.c_str());
     }
+}
+
+GstElement *Image2RTSPNodelet::pipeline_push_create(const std::string &pipeline_str, GstElement **appsrc_out) {
+    GError *error = nullptr;
+    GstElement *pipeline = gst_parse_launch(pipeline_str.c_str(), &error);
+
+    if (!pipeline) {
+        NODELET_ERROR("Failed to create push pipeline: %s",
+                      error ? error->message : "unknown error");
+        if (error) g_error_free(error);
+        return nullptr;
+    }
+
+    GstElement *src = gst_bin_get_by_name(GST_BIN(pipeline), "imagesrc");
+    if (src) {
+        gst_util_set_object_arg(G_OBJECT(src), "format", "time");
+        *appsrc_out = src;
+    } else {
+        NODELET_ERROR("Push pipeline has no element named 'imagesrc'");
+    }
+
+    gst_element_set_state(pipeline, GST_STATE_PLAYING);
+    return pipeline;
 }
 
 /* Modified from https://github.com/ProjectArtemis/gst_video_server/blob/master/src/server_nodelet.cpp */
@@ -110,7 +178,7 @@ GstCaps* Image2RTSPNodelet::gst_caps_new_from_image(const sensor_msgs::Image::Co
             "format", G_TYPE_STRING, format->second.c_str(),
             "width", G_TYPE_INT, msg->width,
             "height", G_TYPE_INT, msg->height,
-            "framerate", GST_TYPE_FRACTION, 10, 1,
+            "framerate", GST_TYPE_FRACTION, 30, 1,
             nullptr);
 }
 
@@ -121,19 +189,42 @@ void Image2RTSPNodelet::imageCallback(const sensor_msgs::Image::ConstPtr& msg, c
     GstCaps *caps;
     char *gst_type, *gst_format=(char *)"";
     // g_print("Image encoding: %s\n", msg->encoding.c_str());
-    if (appsrc[topic] != NULL) {
-        // Set caps from message
-        caps = gst_caps_new_from_image(msg);
-        gst_app_src_set_caps(appsrc[topic], caps);
+        if (appsrc[topic] != NULL) {
 
-        buf = gst_buffer_new_allocate(nullptr, msg->data.size(), nullptr);
-        gst_buffer_fill(buf, 0, msg->data.data(), msg->data.size());
+        GstCaps *caps = gst_caps_new_from_image(msg);
+
+        if (!caps) {
+            ROS_ERROR("Unable to create GStreamer caps for image encoding '%s'",
+                    msg->encoding.c_str());
+            return;
+        }
+
+        // ROS_INFO_STREAM("GStreamer caps: "
+        //                 << gst_caps_to_string(caps));
+
+        gst_app_src_set_caps(appsrc[topic], caps);
+        gst_caps_unref(caps);
+
+        GstBuffer *buf =
+            gst_buffer_new_allocate(nullptr, msg->data.size(), nullptr);
+
+        gst_buffer_fill(
+            buf,
+            0,
+            msg->data.data(),
+            msg->data.size()
+        );
+
         GST_BUFFER_FLAG_SET(buf, GST_BUFFER_FLAG_LIVE);
 
-        gst_app_src_push_buffer(appsrc[topic], buf);
+        GstFlowReturn ret =
+            gst_app_src_push_buffer(appsrc[topic], buf);
+
+        if (ret != GST_FLOW_OK) {
+            ROS_ERROR("gst_app_src_push_buffer failed: %d", ret);
+        }
     }
 }
-
 
 void Image2RTSPNodelet::url_connected(string url) {
     std::string mountpoint, source, type;
